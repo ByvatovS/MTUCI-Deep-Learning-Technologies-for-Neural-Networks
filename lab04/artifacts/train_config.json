@@ -21,8 +21,8 @@
   "batch": 8,
   "lr": 0.0002,
   "max_len": 256,
-  "train_minutes": 8.677824868066667,
-  "peak_memory_gb": 11.503,
+  "train_minutes": 8.94860711325,
+  "peak_memory_gb": 10.393,
   "device": "cuda",
   "seed": 0
 }

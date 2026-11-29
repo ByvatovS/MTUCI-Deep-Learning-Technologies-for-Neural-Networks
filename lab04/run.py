@@ -13,6 +13,7 @@ import os
 import random
 import re
 import time
+from collections import Counter
 from typing import Any
 from pathlib import Path
 
@@ -92,7 +93,50 @@ def predict(model, tokenizer, rows, examples, device: torch.device) -> tuple[lis
 
 
 
+#---------------------------------------------- METRICS
+def metrics_for(labels: list[int], predictions: list[int | None]) -> dict[str, object]:
+    per_class: dict[str, float] = {}
+    for cls in range(1, 6):
+        tp = sum(label == cls and pred == cls for label, pred in zip(labels, predictions))
+        fp = sum(label != cls and pred == cls for label, pred in zip(labels, predictions))
+        fn = sum(label == cls and pred != cls for label, pred in zip(labels, predictions))
+        per_class[str(cls)] = 2 * tp / (2 * tp + fp + fn) if 2 * tp + fp + fn else 0.0
+    valid = [(label, pred) for label, pred in zip(labels, predictions) if pred is not None]
+    mae = sum(abs(label - pred) for label, pred in valid) / len(valid) if valid else None
+    return {
+        "accuracy": sum(label == pred for label, pred in zip(labels, predictions)) / len(labels),
+        "f1_macro": sum(per_class.values()) / 5, "f1_per_class": per_class,
+        "mae_stars": mae, "invalid": len(labels) - len(valid),
+    }
 
+
+def class_counts(labels: list[int]) -> dict[str, int]:
+    counts = Counter(labels)
+    return {str(cls): counts[cls] for cls in range(1, 6)}
+
+
+def peak_memory_gb(device: torch.device) -> float | None:
+    if device.type == "cuda":
+        return round(torch.cuda.max_memory_allocated(device) / 1024**3, 3)
+    if device.type == "mps":
+        return round(torch.mps.current_allocated_memory() / 1024**3, 3)
+    return None
+
+
+
+#---------------------------------------------- RESULT ASSEMBLY
+def result_for(
+    labels: list[int], predictions: list[int | None], sec_per_example: float,
+    prompt_tokens: int, device: torch.device,
+) -> dict[str, Any]:
+    result = metrics_for(labels, predictions)
+    result["sec_per_example"] = sec_per_example
+    result["prompt_tokens"] = prompt_tokens
+    result["peak_memory_gb"] = peak_memory_gb(device)
+    return result
+
+
+#---------------------------------------------- EVALUATION PIPELINE
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--fast", action="store_true", help="первые 24 тестовых отзыва")
@@ -110,6 +154,47 @@ def main() -> None:
     rows = dataset["test"].select(range(limit))
     labels = [int(row["label"]) + 1 for row in rows]
     few_examples = few_shot_examples(dataset["validation"])
+
+
+
+    print(f"Загружаю {MODEL_NAME} на {device}; оценка {limit} отзывов")
+    load_kwargs = model_load_kwargs()
+    tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME, **load_kwargs)
+    if tokenizer.pad_token_id is None: tokenizer.pad_token = tokenizer.eos_token
+    base = AutoModelForCausalLM.from_pretrained(MODEL_NAME, dtype=dtype, **load_kwargs).to(device)
+    zero, raw_zero, zero_seconds, zero_tokens = predict(base, tokenizer, rows, None, device)
+    few, raw_few, few_seconds, few_tokens = predict(base, tokenizer, rows, few_examples, device)
+    modes = {
+        "zero_shot": result_for(labels, zero, zero_seconds, zero_tokens, device),
+        "few_shot": result_for(labels, few, few_seconds, few_tokens, device),
+    }
+    adapter_predictions: list[int | None] = [None] * len(rows)
+    raw_adapter: list[str] = [""] * len(rows)
+    if ADAPTER.exists() and (ADAPTER / "adapter_config.json").exists():
+        print("Подключаю LoRA-адаптер...")
+        adapter_model = PeftModel.from_pretrained(base, ADAPTER).to(device)
+        adapter_predictions, raw_adapter, seconds, tokens = predict(adapter_model, tokenizer, rows, None, device)
+        modes["adapter"] = result_for(labels, adapter_predictions, seconds, tokens, device)
+    else:
+        print("Адаптер не найден: записаны zero-shot и few-shot. Сначала запустите train.ipynb.")
+
+    fields = ["idx", "label", "zero_shot", "few_shot", "adapter", "raw_zero_shot", "raw_few_shot", "raw_adapter"]
+    with (ARTIFACTS / "predictions.csv").open("w", encoding="utf-8", newline="") as file:
+        writer = csv.DictWriter(file, fieldnames=fields); writer.writeheader()
+        for index, label in enumerate(labels):
+            writer.writerow({
+                "idx": index, "label": label, "zero_shot": zero[index] or "", "few_shot": few[index] or "",
+                "adapter": adapter_predictions[index] or "", "raw_zero_shot": raw_zero[index],
+                "raw_few_shot": raw_few[index], "raw_adapter": raw_adapter[index],
+            })
+    metrics = {
+        "model": MODEL_NAME, "dataset": DATASET_NAME, "n_test": len(rows), "fast": args.fast,
+        "device": str(device), "class_counts": class_counts(labels), "few_shot_examples": few_examples,
+        "modes": modes,
+    }
+    (ARTIFACTS / "metrics.json").write_text(json.dumps(metrics, ensure_ascii=False, indent=2), encoding="utf-8")
+    for name, values in modes.items():
+        print(f"{name}: accuracy={values['accuracy']:.3f}, macro-F1={values['f1_macro']:.3f}, MAE={values['mae_stars']}")
 
 
 
