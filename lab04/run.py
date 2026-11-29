@@ -9,15 +9,62 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import os
+import random
+import re
 import time
 from typing import Any
+from pathlib import Path
 
 import torch
 
-from common import (
-    ADAPTER, ARTIFACTS, DATASET_NAME, MODEL_NAME, SEED, chat_ids,
-    device_and_dtype, few_shot_examples, load_reviews, messages_for, parse_star, 
-)
+#---------------------------------------------- PATHS AND CONSTANTS
+HERE = Path(__file__).resolve().parent
+ARTIFACTS = HERE / "artifacts"
+ADAPTER = ARTIFACTS / "adapter"
+MODEL_NAME = "Qwen/Qwen3-0.6B"
+DATASET_NAME = "mteb/GeoreviewClassification"
+SEED = 0
+SYSTEM_PROMPT = "Ты классифицируешь отзыв об организации. Определи оценку автора от 1 до 5. Отвечай только одной цифрой от 1 до 5."
+
+
+def device_and_dtype():
+    if torch.cuda.is_available(): return torch.device("cuda"), torch.float16
+    if torch.backends.mps.is_available(): return torch.device("mps"), torch.float32
+    return torch.device("cpu"), torch.float32
+
+def model_load_kwargs():
+    return {}
+
+
+#---------------------------------------------- DATA SELECTION
+def load_reviews(data_path=None):
+    from datasets import load_dataset, load_from_disk
+    return load_from_disk(data_path or os.environ["LAB_DATA"]) if data_path or os.environ.get("LAB_DATA") else load_dataset(DATASET_NAME)
+
+def few_shot_examples(split):
+    result, seen = [], set()
+    for row in split:
+        if row["label"] not in seen:
+            result.append({"text": row["text"], "label": int(row["label"]) + 1}); seen.add(row["label"])
+        if len(result) == 5: return result
+
+
+
+#---------------------------------------------- PROMPT CONSTRUCTION
+def messages_for(text, examples=None):
+    messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+    for example in examples or []:
+        messages += [{"role": "user", "content": f"Отзыв:\n{example['text']}\n\nОценка?"}, {"role": "assistant", "content": str(example["label"])}]
+    return messages + [{"role": "user", "content": f"Отзыв:\n{text}\n\nОценка?"}]
+
+def chat_ids(tokenizer, messages, add_generation_prompt, max_len=2048):
+    text = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=add_generation_prompt, enable_thinking=False)
+    return tokenizer(text, add_special_tokens=False, truncation=True, max_length=max_len)["input_ids"]
+
+def parse_star(raw):
+    match = re.search(r"(?<!\d)([1-5])(?!\d)", raw)
+    return int(match.group(1)) if match else None
 
 #---------------------------------------------- GENERATION AND PARSING
 @torch.inference_mode()
