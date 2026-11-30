@@ -253,6 +253,114 @@ def generate_json(model: Any, tokenizer: Any, messages: list[dict[str, str]], de
     return tokenizer.decode(generated, skip_special_tokens=True).strip(), len(ids), seconds
 
 
+# ---------------------------------------------- METRICS AND EVALUATION
+def outcome(question: dict[str, Any], answer: str) -> str:
+    if answer.strip() and is_refusal(answer):
+        return "refusal_correct" if question["answerable"] is False else "refusal_wrong"
+    matches = [reference for reference in question["answers"] if normalize(reference) in normalize(answer)]
+    if answer.strip() and question["answerable"] and matches:
+        return "correct"
+    return "fabricated"
+
+
+def mode_metrics(rows: list[dict[str, str]], questions: dict[int, dict[str, Any]], column: str, prompt_tokens: float, seconds: float) -> dict[str, Any]:
+    outcomes = [outcome(questions[int(row["id"])], row[column]) for row in rows]
+    answerable = sum(question["answerable"] for question in questions.values())
+    unanswerable = len(questions) - answerable
+    return {
+        "correct": outcomes.count("correct") / answerable,
+        "fabricated": outcomes.count("fabricated") / len(rows),
+        "refusal_correct": outcomes.count("refusal_correct") / unanswerable,
+        "refusal_wrong": outcomes.count("refusal_wrong") / answerable,
+        "invalid": sum(not row[column].strip() for row in rows),
+        "prompt_tokens": prompt_tokens / len(rows),
+        "sec_per_question": seconds / len(rows),
+    }
+
+
+def evaluate(chunks: list[dict[str, Any]], retrieval: dict[str, Any], questions: list[dict[str, Any]], device: torch.device) -> tuple[list[dict[str, str]], dict[str, Any]]:
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    print(f"Загружаю чат-модель {QWEN_MODEL} на {device}...")
+    _, dtype = device_and_dtype()
+    tokenizer = AutoTokenizer.from_pretrained(QWEN_MODEL)
+    if tokenizer.pad_token_id is None:
+        tokenizer.pad_token = tokenizer.eos_token
+    model = AutoModelForCausalLM.from_pretrained(QWEN_MODEL, dtype=dtype).to(device).eval()
+
+    retrieval_by_id = {row["id"]: row for row in retrieval["questions"]}
+    rows: list[dict[str, str]] = []
+    token_totals = {"no_search": 0, "rag": 0, "rag_verified": 0}
+    second_tokens = 0
+    time_totals = {"no_search": 0.0, "rag": 0.0, "rag_verified": 0.0}
+
+    for number, question in enumerate(questions, 1):
+        print(f"Вопрос {number}/{len(questions)}: {question['id']}")
+        raw_no, tokens_no, seconds_no = generate_json(model, tokenizer, messages_no_search(question["question"]), device)
+        no_search, _ = parse_json_answer(raw_no)
+        found = retrieval_by_id[question["id"]]
+        raw_rag, tokens_rag, seconds_rag = generate_json(model, tokenizer, messages_rag(question["question"], context_text(chunks, found["top"])), device)
+        rag, source = parse_json_answer(raw_rag)
+        verdict, raw_verifier, verified, verifier_seconds = "", "", rag, 0.0
+
+        if rag and not is_refusal(rag):
+            if source is not None and 1 <= source <= TOP_K:
+                selected_id = found["top"][source - 1]
+                raw_verifier, verifier_tokens, verifier_seconds = generate_json(model, tokenizer, messages_rag(question["question"], context_text(chunks, [selected_id])), device)
+                second_tokens += verifier_tokens
+                second_answer, _ = parse_json_answer(raw_verifier)
+                verdict = "да" if second_answer and not is_refusal(second_answer) and same_answer(rag, second_answer) else "нет"
+            else:
+                verdict = "нет"
+            if verdict == "нет":
+                verified = REFUSAL
+
+        token_totals["no_search"] += tokens_no
+        token_totals["rag"] += tokens_rag
+        token_totals["rag_verified"] += tokens_rag
+        time_totals["no_search"] += seconds_no
+        time_totals["rag"] += seconds_rag
+        time_totals["rag_verified"] += seconds_rag + verifier_seconds
+        rows.append({
+            "id": str(question["id"]), "answerable": str(int(question["answerable"])),
+            "no_search": no_search, "rag": rag, "rag_source": str(source or ""), "verdict": verdict,
+            "rag_verified": verified, "raw_no_search": raw_no, "raw_rag": raw_rag,
+            "raw_verifier": raw_verifier,
+        })
+
+    token_totals["rag_verified"] += second_tokens
+    question_map = {question["id"]: question for question in questions}
+    modes = {
+        "no_search": mode_metrics(rows, question_map, "no_search", token_totals["no_search"], time_totals["no_search"]),
+        "rag": mode_metrics(rows, question_map, "rag", token_totals["rag"], time_totals["rag"]),
+        "rag_verified": mode_metrics(rows, question_map, "rag_verified", token_totals["rag_verified"], time_totals["rag_verified"]),
+    }
+    flagged = flagged_fabricated = fabricated = checked = 0
+    for row in rows:
+        if not row["verdict"]:
+            continue
+        checked += 1
+        fabricated_here = outcome(question_map[int(row["id"])], row["rag"]) == "fabricated"
+        fabricated += fabricated_here
+        if row["verdict"] == "нет":
+            flagged += 1
+            flagged_fabricated += fabricated_here
+    verifier = {
+        "checked": checked, "flagged": flagged,
+        "precision": flagged_fabricated / flagged if flagged else 0.0,
+        "recall": flagged_fabricated / fabricated if fabricated else 0.0,
+    }
+    return rows, {"modes": modes, "verifier": verifier}
+
+
+def write_csv(rows: list[dict[str, str]]) -> None:
+    fields = ["id", "answerable", "no_search", "rag", "rag_source", "verdict", "rag_verified", "raw_no_search", "raw_rag", "raw_verifier"]
+    with (ARTIFACTS / "answers.csv").open("w", encoding="utf-8", newline="") as file:
+        writer = csv.DictWriter(file, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows(rows)
+
+
 
 
 def main() -> None:
@@ -271,6 +379,24 @@ def main() -> None:
     device, _ = device_and_dtype()
     retrieval = build_retrieval(chunks, questions, device)
     (ARTIFACTS / "retrieval.json").write_text(json.dumps(retrieval, ensure_ascii=False, indent=2), encoding="utf-8")
+    device, _ = device_and_dtype()
+    retrieval = build_retrieval(chunks, questions, device)
+    (ARTIFACTS / "retrieval.json").write_text(json.dumps(retrieval, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"Доля попаданий поиска: {retrieval['hit_rate']:.3f}")
+    rows, evaluation = evaluate(chunks, retrieval, questions, device)
+    write_csv(rows)
+    word_counts = [len(chunk["text"].split()) for chunk in chunks]
+    metrics = {
+        "model": QWEN_MODEL, "encoder": ENCODER_MODEL, "fast": args.fast, "device": str(device),
+        "k": TOP_K, "n_questions": len(questions), "n_unanswerable": sum(not item["answerable"] for item in questions),
+        "n_chunks": len(chunks), "chunk_words_mean": round(float(np.mean(word_counts)), 3), "chunk_words_max": max(word_counts),
+        "modes": evaluation["modes"], "verifier": evaluation["verifier"],
+    }
+    (ARTIFACTS / "metrics.json").write_text(json.dumps(metrics, ensure_ascii=False, indent=2), encoding="utf-8")
+    for name, values in metrics["modes"].items():
+        print(f"{name}: correct={values['correct']:.3f}, fabricated={values['fabricated']:.3f}")
+    print(f"Verifier: checked={metrics['verifier']['checked']}, flagged={metrics['verifier']['flagged']}")
+
 
 
 if __name__ == "__main__":
