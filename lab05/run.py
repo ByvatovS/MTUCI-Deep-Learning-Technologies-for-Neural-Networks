@@ -100,6 +100,75 @@ def split_into_chunks(corpus: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 
+# ---------------------------------------------- E5 RETRIEVAL
+def device_and_dtype() -> tuple[torch.device, torch.dtype]:
+    if torch.cuda.is_available():
+        return torch.device("cuda"), torch.float16
+    if torch.backends.mps.is_available():
+        return torch.device("mps"), torch.float32
+    return torch.device("cpu"), torch.float32
+
+
+def masked_mean(hidden: torch.Tensor, attention_mask: torch.Tensor) -> torch.Tensor:
+    mask = attention_mask.unsqueeze(-1).to(dtype=hidden.dtype)
+    return (hidden * mask).sum(dim=1) / mask.sum(dim=1).clamp_min(1)
+
+
+@torch.inference_mode()
+def embed_texts(model: Any, tokenizer: Any, texts: list[str], device: torch.device, batch_size: int = 16) -> np.ndarray:
+    vectors: list[np.ndarray] = []
+    for start in range(0, len(texts), batch_size):
+        encoded = tokenizer(
+            texts[start:start + batch_size], return_tensors="pt", padding=True,
+            truncation=True, max_length=512, add_special_tokens=False,
+        )
+        encoded = {name: value.to(device) for name, value in encoded.items()}
+        hidden = model(**encoded).last_hidden_state
+        vectors.append(masked_mean(hidden, encoded["attention_mask"]).float().cpu().numpy())
+    matrix = np.concatenate(vectors, axis=0)
+    return matrix / np.linalg.norm(matrix, axis=1, keepdims=True).clip(min=1e-12)
+
+
+def chunk_for_encoder(chunk: dict[str, Any]) -> str:
+    heading = f"{chunk['heading']}\n" if chunk["heading"] else ""
+    return f"passage: {heading}{chunk['text']}"
+
+
+def squeeze(text: str) -> str:
+    return "".join(text.split())
+
+
+def build_retrieval(chunks: list[dict[str, Any]], questions: list[dict[str, Any]], device: torch.device) -> dict[str, Any]:
+    from transformers import AutoModel, AutoTokenizer
+
+    print(f"Загружаю энкодер {ENCODER_MODEL}...")
+    tokenizer = AutoTokenizer.from_pretrained(ENCODER_MODEL)
+    model = AutoModel.from_pretrained(ENCODER_MODEL).to(device).eval()
+    chunk_vectors = embed_texts(model, tokenizer, [chunk_for_encoder(chunk) for chunk in chunks], device)
+    question_vectors = embed_texts(model, tokenizer, [f"query: {question['question']}" for question in questions], device)
+
+    rows: list[dict[str, Any]] = []
+    for question, vector in zip(questions, question_vectors):
+        scores = vector @ chunk_vectors.T
+        top = np.argsort(-scores, kind="stable")[:TOP_K].astype(int).tolist()
+        if question["answerable"]:
+            evidence = squeeze(question["evidence"])
+            hit: bool | None = any(evidence in squeeze(chunks[index]["text"]) for index in top)
+        else:
+            hit = None
+        rows.append({
+            "id": question["id"], "top": top,
+            "scores": [round(float(scores[index]), 6) for index in top], "hit": hit,
+        })
+
+    del model
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    hits = [row["hit"] for row in rows if row["hit"] is not None]
+    return {"encoder": ENCODER_MODEL, "k": TOP_K, "questions": rows, "hit_rate": sum(hits) / len(hits)}
+
+
 
 def main() -> None:
     parser = argparse.ArgumentParser()
@@ -113,6 +182,10 @@ def main() -> None:
     (ARTIFACTS / "chunks.json").write_text(json.dumps(chunks, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"Фрагментов: {len(chunks)}; вопросов: {len(questions)}")
 
+
+    device, _ = device_and_dtype()
+    retrieval = build_retrieval(chunks, questions, device)
+    (ARTIFACTS / "retrieval.json").write_text(json.dumps(retrieval, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 if __name__ == "__main__":
