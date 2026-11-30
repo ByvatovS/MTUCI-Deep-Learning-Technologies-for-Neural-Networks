@@ -18,6 +18,7 @@ part-time/assignments/*/solution/
 !assignments/*/examples/*.csv
 !part-time/assignments/*/examples/*.csv
 */corpus.txt
+lab05/data/
 *.pt
 
 # заочники: колоды не коммитятся, как и у очников
