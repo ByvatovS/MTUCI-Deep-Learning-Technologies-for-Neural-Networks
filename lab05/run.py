@@ -170,6 +170,91 @@ def build_retrieval(chunks: list[dict[str, Any]], questions: list[dict[str, Any]
 
 
 
+# ---------------------------------------------- PROMPTS AND MODEL OUTPUT
+def messages_no_search(question: str) -> list[dict[str, str]]:
+    return [
+        {"role": "system", "content": (
+            "Кратко ответь на вопрос о материалах курса. Верни строго одну строку корректного JSON "
+            "вида {\"answer\": \"...\", \"source\": null}. Если достоверного ответа нет, напиши "
+            "{\"answer\": \"нет данных\", \"source\": null}."
+        )},
+        {"role": "user", "content": f"Вопрос: {question}"},
+    ]
+
+
+def context_text(chunks: list[dict[str, Any]], ids: list[int]) -> str:
+    parts = []
+    for number, chunk_id in enumerate(ids, 1):
+        chunk = chunks[chunk_id]
+        title = f"; заголовок: {chunk['heading']}" if chunk["heading"] else ""
+        parts.append(f"[{number}] Документ: {chunk['doc']}{title}\n{chunk['text']}")
+    return "\n\n".join(parts)
+
+
+def messages_rag(question: str, context: str) -> list[dict[str, str]]:
+    return [
+        {"role": "system", "content": (
+            "Ты отвечаешь только по данным фрагментам материалов курса. Ответь коротко и точно. "
+            "Верни строго одну строку корректного JSON вида {\"answer\": \"...\", \"source\": номер}. "
+            "source — номер фрагмента, который подтверждает ответ. Если ответа во фрагментах нет, верни "
+            "{\"answer\": \"нет данных\", \"source\": null}."
+        )},
+        {"role": "user", "content": f"Фрагменты:\n{context}\n\nВопрос: {question}"},
+    ]
+
+
+def normalize(text: str) -> str:
+    return "".join(symbol for symbol in text.lower().replace("ё", "е") if symbol.isalnum())
+
+
+def is_refusal(answer: str) -> bool:
+    return normalize(REFUSAL) in normalize(answer)
+
+
+def same_answer(first: str, second: str) -> bool:
+    first_normalized, second_normalized = normalize(first), normalize(second)
+    return bool(first_normalized and second_normalized and (
+        first_normalized in second_normalized or second_normalized in first_normalized
+    ))
+
+
+def parse_json_answer(raw: str) -> tuple[str, int | None]:
+    """Возвращает answer и допустимый source; пустой answer означает invalid."""
+    match = JSON_PATTERN.search(raw)
+    if match is None:
+        return "", None
+    try:
+        parsed = json.loads(match.group())
+    except json.JSONDecodeError:
+        return "", None
+    answer = parsed.get("answer")
+    if not isinstance(answer, (str, int, float)) or isinstance(answer, bool):
+        return "", None
+    source = parsed.get("source")
+    source = source if isinstance(source, int) and not isinstance(source, bool) else None
+    return str(answer).strip(), source
+
+
+def chat_input_ids(tokenizer: Any, messages: list[dict[str, str]]) -> list[int]:
+    text = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True, enable_thinking=False)
+    return tokenizer(text, add_special_tokens=False)["input_ids"]
+
+
+@torch.inference_mode()
+def generate_json(model: Any, tokenizer: Any, messages: list[dict[str, str]], device: torch.device) -> tuple[str, int, float]:
+    ids = chat_input_ids(tokenizer, messages)
+    input_ids = torch.tensor([ids], dtype=torch.long, device=device)
+    started = time.perf_counter()
+    generated = model.generate(
+        input_ids=input_ids, max_new_tokens=MAX_NEW_TOKENS, do_sample=False,
+        pad_token_id=tokenizer.pad_token_id, eos_token_id=tokenizer.eos_token_id, use_cache=True,
+    )[0, len(ids):]
+    seconds = time.perf_counter() - started
+    return tokenizer.decode(generated, skip_special_tokens=True).strip(), len(ids), seconds
+
+
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--fast", action="store_true", help="взять первые 10 вопросов")
