@@ -9,7 +9,13 @@ import gc
 import json
 import os
 import re
+import shutil
+import socket
+import subprocess
+import time
+import urllib.error
 import urllib.request
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +31,9 @@ QUESTIONS_URL = "https://raw.githubusercontent.com/pmenshih/tgo-course/main/assi
 QWEN_MODEL = "Qwen/Qwen3-0.6B"
 ENCODER_MODEL = "intfloat/multilingual-e5-small"
 TOP_K = 5
+SERVER_HOST = "127.0.0.1"
+SERVER_PORT = 8090
+SERVER_URL = f"http://{SERVER_HOST}:{SERVER_PORT}"
 
 
 # ---------------------------------------------- DATA AND CHUNKS
@@ -204,10 +213,118 @@ def count_tokens(tokenizer: Any, text: str) -> int:
     return len(tokenizer(text, add_special_tokens=False)["input_ids"])
 
 
+# ---------------------------------------------- LLAMA SERVER
+def resolve_server(server: str | None = None) -> str:
+    """Находит исполняемый файл из --server, LAB_SERVER или PATH."""
+    requested = server or os.environ.get("LAB_SERVER") or "llama-server"
+    executable = shutil.which(requested)
+    if executable is None:
+        raise FileNotFoundError(
+            f"Не найден llama-server: {requested}. Установите llama.cpp или укажите путь через --server / LAB_SERVER."
+        )
+    return str(Path(executable).resolve())
+
+
+def wait_for_server(process: subprocess.Popen, timeout: float = 180.0) -> None:
+    """Ждёт ответа /health с кодом 200 или сообщает об ошибке запуска."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            raise RuntimeError(f"llama-server завершился при запуске с кодом {process.returncode}")
+        try:
+            with urllib.request.urlopen(f"{SERVER_URL}/health", timeout=2) as response:
+                if response.status == 200 and process.poll() is None:
+                    return
+        except (urllib.error.URLError, TimeoutError, OSError):
+            pass
+        time.sleep(0.25)
+    raise TimeoutError(f"llama-server не ответил на /health за {timeout:g} секунд")
+
+
+@contextmanager
+def running_server(model_path: Path, server: str | None = None):
+    """Запускает сервер для GGUF и гарантированно останавливает его после работы."""
+    executable = resolve_server(server)
+    model_path = Path(model_path).resolve()
+    if not model_path.is_file():
+        raise FileNotFoundError(f"Файл весов GGUF не найден: {model_path}")
+
+    # Не отправляем запросы в уже запущенный чужой сервер на этом порту.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.settimeout(1)
+        if probe.connect_ex((SERVER_HOST, SERVER_PORT)) == 0:
+            raise RuntimeError(f"Порт {SERVER_PORT} уже занят. Освободите его перед запуском лабораторной.")
+
+    command = [
+        executable, "--model", str(model_path), "--host", SERVER_HOST,
+        "--port", str(SERVER_PORT), "--ctx-size", "4096", "--parallel", "1", "--cache-ram", "0",
+    ]
+    process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        wait_for_server(process)
+        yield process
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+
+
+def request_completion(prompt: str, timeout: float = 180.0) -> tuple[str, float, float]:
+    """Читает SSE-ответ и возвращает текст, время первого токена и полное время."""
+    payload = {
+        "prompt": prompt, "n_predict": 64, "temperature": 0,
+        "stream": True, "cache_prompt": False,
+    }
+    request = urllib.request.Request(
+        f"{SERVER_URL}/completion", data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Accept": "text/event-stream"}, method="POST",
+    )
+    pieces: list[str] = []
+    first_token_time: float | None = None
+    finished = False
+    started = time.perf_counter()
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            for line in response:
+                line = line.decode("utf-8").strip()
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    finished = True
+                    break
+                event = json.loads(data)
+                if event.get("error"):
+                    raise RuntimeError(f"Ошибка llama-server: {event['error']}")
+                content = event.get("content", "")
+                if not isinstance(content, str):
+                    raise ValueError("llama-server вернул некорректное поле content")
+                if content:
+                    if first_token_time is None:
+                        first_token_time = time.perf_counter() - started
+                    pieces.append(content)
+                if event.get("stop") is True:
+                    finished = True
+                    break
+            total_time = time.perf_counter() - started
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"Не удалось получить ответ от llama-server: {exc}") from exc
+    if not finished:
+        raise RuntimeError("Поток llama-server прервался до завершающего события")
+    if first_token_time is None:
+        raise RuntimeError("llama-server завершил поток без текстового ответа")
+    return "".join(pieces), first_token_time, total_time
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--fast", action="store_true", help="режим CI: пересчет показателей по журналу")
     ap.add_argument("--data", help="папка с corpus.json и questions.json (или переменная LAB_DATA)")
+    ap.add_argument("--server", help="путь к llama-server (или переменная LAB_SERVER)")
     args = ap.parse_args()
     ARTIFACTS.mkdir(exist_ok=True)
     raise NotImplementedError("работа не начата")
