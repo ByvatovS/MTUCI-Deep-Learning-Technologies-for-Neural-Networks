@@ -12,14 +12,18 @@ import re
 import shutil
 import socket
 import subprocess
+import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
 from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+import psutil
 import torch
 
 HERE = Path(__file__).resolve().parent
@@ -34,6 +38,12 @@ TOP_K = 5
 SERVER_HOST = "127.0.0.1"
 SERVER_PORT = 8090
 SERVER_URL = f"http://{SERVER_HOST}:{SERVER_PORT}"
+VARIANTS = {
+    "bf16": "qwen3-0.6b-bf16.gguf",
+    "q8_0": "qwen3-0.6b-q8_0.gguf",
+    "q4_k_m": "qwen3-0.6b-q4_k_m.gguf",
+}
+JSON_PATTERN = re.compile(r"\{.*?\}", re.DOTALL)
 
 
 # ---------------------------------------------- DATA AND CHUNKS
@@ -320,14 +330,150 @@ def request_completion(prompt: str, timeout: float = 180.0) -> tuple[str, float,
     return "".join(pieces), first_token_time, total_time
 
 
+# ---------------------------------------------- EXPERIMENT AND JOURNAL
+def parse_json_answer(raw: str) -> tuple[str | None, int | None]:
+    """Извлекает первый JSON-ответ в формате, который проверяют тесты."""
+    match = JSON_PATTERN.search(raw)
+    if match is None:
+        return None, None
+    try:
+        parsed = json.loads(match.group())
+    except json.JSONDecodeError:
+        return None, None
+    if not isinstance(parsed, dict):
+        return None, None
+    answer, source = parsed.get("answer"), parsed.get("source")
+    if not isinstance(answer, (str, int, float)) or isinstance(answer, bool) or not str(answer).strip():
+        return None, None
+    if not isinstance(source, int) or isinstance(source, bool):
+        source = None
+    return str(answer).strip(), source
+
+
+@contextmanager
+def monitor_rss(process: subprocess.Popen):
+    """Измеряет пиковую RSS процесса сервера во время обработки запросов."""
+    server_process = psutil.Process(process.pid)
+    stopped = threading.Event()
+    peak = [server_process.memory_info().rss]
+
+    def sample() -> None:
+        while not stopped.wait(0.05):
+            try:
+                peak[0] = max(peak[0], server_process.memory_info().rss)
+            except psutil.NoSuchProcess:
+                return
+
+    thread = threading.Thread(target=sample, daemon=True)
+    thread.start()
+    try:
+        yield peak
+    finally:
+        stopped.set()
+        thread.join()
+        try:
+            peak[0] = max(peak[0], server_process.memory_info().rss)
+        except psutil.NoSuchProcess:
+            pass
+
+
+def server_version(executable: str) -> str:
+    """Получает строку версии запущенного исполняемого файла llama-server."""
+    result = subprocess.run(
+        [executable, "--version"], capture_output=True, text=True, encoding="utf-8",
+        errors="replace", timeout=30, check=True,
+    )
+    version = (result.stdout or result.stderr).strip()
+    if not version:
+        raise RuntimeError("llama-server --version не вернул строку версии")
+    return version
+
+
+def make_request_row(
+    variant: str, question: dict[str, Any], search: dict[str, Any],
+    chunks: list[dict[str, Any]], tokenizer: Any, warmup: bool,
+) -> dict[str, Any]:
+    """Готовит один запрос и возвращает запись журнала без эталонного ответа."""
+    context = context_text(chunks, search["top"])
+    prompt = make_prompt(tokenizer, messages_rag(question["question"], context))
+    prompt_tokens = count_tokens(tokenizer, prompt)
+    started = datetime.now().astimezone().isoformat(timespec="seconds")
+    raw, ttft, total = request_completion(prompt)
+    answer, source = parse_json_answer(raw)
+    return {
+        "variant": variant, "id": question["id"], "warmup": warmup, "started": started,
+        "top": search["top"], "scores": search["scores"],
+        "prompt_tokens": prompt_tokens, "output_tokens": count_tokens(tokenizer, raw),
+        "ttft_sec": ttft, "total_sec": total, "raw": raw, "answer": answer, "source": source,
+    }
+
+
+def write_json_atomic(path: Path, payload: str) -> None:
+    """Записывает результат через временный файл, не обрывая существующий файл при ошибке."""
+    temporary_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as handle:
+            temporary_path = Path(handle.name)
+            handle.write(payload)
+        os.replace(temporary_path, path)
+    finally:
+        if temporary_path is not None and temporary_path.exists():
+            temporary_path.unlink()
+
+
+def run_experiment(data_path: str | None, server: str | None) -> None:
+    """Выполняет три прогона и сохраняет журнал и метаданные измерений."""
+    from transformers import AutoTokenizer
+
+    executable = resolve_server(server)
+    model_paths = {name: MODELS / filename for name, filename in VARIANTS.items()}
+    for path in model_paths.values():
+        if not path.is_file():
+            raise FileNotFoundError(f"Файл весов GGUF не найден: {path}")
+    version = server_version(executable)
+    corpus, questions = load_data(data_path)
+    if not questions:
+        raise ValueError("Список вопросов пуст")
+    chunks = split_into_chunks(corpus)
+    retrieval = build_retrieval(chunks, questions, device_and_dtype()[0])
+    by_id = {row["id"]: row for row in retrieval["questions"]}
+    tokenizer = AutoTokenizer.from_pretrained(QWEN_MODEL)
+    rows: list[dict[str, Any]] = []
+    variant_metadata: dict[str, dict[str, Any]] = {}
+
+    for variant, model_path in model_paths.items():
+        print(f"Вариант {variant}: запускаю сервер...", flush=True)
+        with running_server(model_path, executable) as process:
+            with monitor_rss(process) as peak:
+                warmup = questions[0]
+                rows.append(make_request_row(variant, warmup, by_id[warmup["id"]], chunks, tokenizer, True))
+                for index, question in enumerate(questions, 1):
+                    rows.append(make_request_row(variant, question, by_id[question["id"]], chunks, tokenizer, False))
+                    print(f"{variant}: {index}/{len(questions)}", flush=True)
+            variant_metadata[variant] = {
+                "file": model_path.name, "file_bytes": model_path.stat().st_size, "rss_bytes": peak[0],
+            }
+
+    ARTIFACTS.mkdir(parents=True, exist_ok=True)
+    metadata = {
+        "model": QWEN_MODEL, "encoder": ENCODER_MODEL, "server": version, "k": TOP_K,
+        "ctx_size": 4096, "n_questions": len(questions), "variants": variant_metadata,
+    }
+    write_json_atomic(ARTIFACTS / "run_metadata.json", json.dumps(metadata, ensure_ascii=False, indent=2) + "\n")
+    journal = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows)
+    write_json_atomic(ARTIFACTS / "requests.jsonl", journal)
+    print(f"Журнал сохранён: {ARTIFACTS / 'requests.jsonl'}")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--fast", action="store_true", help="режим CI: пересчет показателей по журналу")
     ap.add_argument("--data", help="папка с corpus.json и questions.json (или переменная LAB_DATA)")
     ap.add_argument("--server", help="путь к llama-server (или переменная LAB_SERVER)")
     args = ap.parse_args()
-    ARTIFACTS.mkdir(exist_ok=True)
-    raise NotImplementedError("работа не начата")
+    if args.fast:
+        raise NotImplementedError("Пересчёт метрик --fast будет добавлен на следующем этапе")
+    run_experiment(args.data, args.server)
 
 
 if __name__ == "__main__":
