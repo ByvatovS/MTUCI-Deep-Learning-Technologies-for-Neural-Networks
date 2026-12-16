@@ -7,6 +7,7 @@
 import argparse
 import gc
 import json
+import math
 import os
 import re
 import shutil
@@ -465,6 +466,122 @@ def run_experiment(data_path: str | None, server: str | None) -> None:
     print(f"Журнал сохранён: {ARTIFACTS / 'requests.jsonl'}")
 
 
+# ---------------------------------------------- METRICS
+def normalize(text: str) -> str:
+    """Нормализует текст для сопоставления с эталонными ответами."""
+    return "".join(symbol for symbol in text.lower().replace("ё", "е") if symbol.isalnum())
+
+
+def is_refusal(answer: str | None) -> bool:
+    """Определяет ответ «нет данных» с учётом регистра и пунктуации."""
+    return answer is not None and normalize("нет данных") in normalize(answer)
+
+
+def outcome(question: dict[str, Any], answer: str | None) -> str:
+    """Классифицирует ответ по эталону вопроса."""
+    if is_refusal(answer):
+        return "refusal_wrong" if question["answerable"] else "refusal_correct"
+    if answer is not None and question["answerable"]:
+        if any(normalize(reference) in normalize(answer) for reference in question["answers"]):
+            return "correct"
+    return "fabricated"
+
+
+def read_journal(path: Path) -> list[dict[str, Any]]:
+    """Читает сохранённые строки журнала и указывает номер ошибочной строки."""
+    if not path.is_file():
+        raise FileNotFoundError(f"Нет журнала {path}. Сначала выполните полный прогон.")
+    rows = []
+    with path.open(encoding="utf-8") as handle:
+        for line_number, line in enumerate(handle, 1):
+            if line.strip():
+                try:
+                    rows.append(json.loads(line))
+                except json.JSONDecodeError as exc:
+                    raise ValueError(f"Некорректный JSON в {path}, строка {line_number}") from exc
+    if not rows:
+        raise ValueError(f"Журнал пуст: {path}")
+    return rows
+
+
+def calculate_metrics(
+    rows: list[dict[str, Any]], questions: list[dict[str, Any]], metadata: dict[str, Any],
+) -> dict[str, Any]:
+    """Вычисляет показатели без прогрева и объединяет их с данными о сервере."""
+    by_id = {question["id"]: question for question in questions}
+    if not by_id or len(by_id) != len(questions):
+        raise ValueError("Список вопросов пуст или содержит повторяющиеся id")
+    if metadata.get("n_questions") != len(questions):
+        raise ValueError("Число вопросов в метаданных не совпадает с текущим набором")
+    if any(row.get("variant") not in VARIANTS for row in rows):
+        raise ValueError("В журнале найден неизвестный вариант весов")
+
+    result = {
+        key: metadata[key] for key in ("model", "encoder", "server", "k", "ctx_size", "n_questions")
+    }
+    result["variants"] = {}
+    for variant in VARIANTS:
+        variant_rows = [row for row in rows if row["variant"] == variant]
+        working = [row for row in variant_rows if row["warmup"] is False]
+        if not any(row["warmup"] is True for row in variant_rows):
+            raise ValueError(f"В журнале нет прогревочного запроса для {variant}")
+        ids = [row["id"] for row in working]
+        if len(ids) != len(by_id) or set(ids) != set(by_id):
+            raise ValueError(f"Для {variant} нужны все вопросы по одному разу")
+        for row in working:
+            if not (0 < row["ttft_sec"] <= row["total_sec"]):
+                raise ValueError(f"Некорректные времена для {variant}, вопрос {row['id']}")
+            if row["prompt_tokens"] <= 0 or row["output_tokens"] <= 0:
+                raise ValueError(f"Некорректное число токенов для {variant}, вопрос {row['id']}")
+
+        n = len(working)
+        total_times = sorted(row["total_sec"] for row in working)
+        generation_time = sum(row["total_sec"] - row["ttft_sec"] for row in working)
+        if generation_time <= 0:
+            raise ValueError(f"Для {variant} сумма времени генерации должна быть больше нуля")
+        answerable = sum(bool(by_id[row["id"]]["answerable"]) for row in working)
+        unanswerable = n - answerable
+        if not answerable or not unanswerable:
+            raise ValueError("Для долей качества нужны вопросы с ответом и без ответа")
+        outcomes = [outcome(by_id[row["id"]], row["answer"]) for row in working]
+        output_tokens = sum(row["output_tokens"] for row in working)
+        saved = metadata["variants"][variant]
+        values = {key: saved[key] for key in ("file", "file_bytes", "rss_bytes")}
+        values.update({
+            "n_requests": n,
+            "ttft_mean": sum(row["ttft_sec"] for row in working) / n,
+            "total_mean": sum(total_times) / n,
+            "total_p95": total_times[math.ceil(0.95 * n) - 1],
+            "tokens_per_second": output_tokens / generation_time,
+            "prompt_tokens_mean": sum(row["prompt_tokens"] for row in working) / n,
+            "output_tokens_total": output_tokens,
+            "refusal_rate": sum(is_refusal(row["answer"]) for row in working) / n,
+            "correct": outcomes.count("correct") / answerable,
+            "fabricated": outcomes.count("fabricated") / n,
+            "refusal_correct": outcomes.count("refusal_correct") / unanswerable,
+            "refusal_wrong": outcomes.count("refusal_wrong") / answerable,
+            "invalid": sum(row["answer"] is None for row in working),
+        })
+        result["variants"][variant] = values
+    return result
+
+
+def recalculate_metrics(data_path: str | None = None) -> None:
+    """Пересчитывает metrics.json по журналу и сохранённым метаданным."""
+    rows = read_journal(ARTIFACTS / "requests.jsonl")
+    metadata_path = ARTIFACTS / "run_metadata.json"
+    # metrics.json также хранит размеры и RSS, поэтому достаточно двух сдаваемых артефактов.
+    if not metadata_path.is_file():
+        metadata_path = ARTIFACTS / "metrics.json"
+    if not metadata_path.is_file():
+        raise FileNotFoundError("Нет run_metadata.json или metrics.json с метаданными полного прогона")
+    metadata = read_json(metadata_path)
+    _, questions = load_data(data_path)
+    metrics = calculate_metrics(rows, questions, metadata)
+    write_json_atomic(ARTIFACTS / "metrics.json", json.dumps(metrics, ensure_ascii=False, indent=2) + "\n")
+    print(f"Метрики сохранены: {ARTIFACTS / 'metrics.json'}")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--fast", action="store_true", help="режим CI: пересчет показателей по журналу")
@@ -472,8 +589,10 @@ def main() -> None:
     ap.add_argument("--server", help="путь к llama-server (или переменная LAB_SERVER)")
     args = ap.parse_args()
     if args.fast:
-        raise NotImplementedError("Пересчёт метрик --fast будет добавлен на следующем этапе")
-    run_experiment(args.data, args.server)
+        recalculate_metrics(args.data)
+    else:
+        run_experiment(args.data, args.server)
+        recalculate_metrics(args.data)
 
 
 if __name__ == "__main__":
