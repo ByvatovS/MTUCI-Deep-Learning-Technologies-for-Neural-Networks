@@ -1,0 +1,25 @@
+{
+  "model": "Qwen/Qwen3-0.6B",
+  "encoder": "intfloat/multilingual-e5-small",
+  "server": "version: 1.2.0-dev (build 1, commit ad73927)\nbuilt with GNU 13.3.0 for Linux x86_64",
+  "k": 5,
+  "ctx_size": 4096,
+  "n_questions": 40,
+  "variants": {
+    "bf16": {
+      "file": "qwen3-0.6b-bf16.gguf",
+      "file_bytes": 1509347712,
+      "rss_bytes": 2086350848
+    },
+    "q8_0": {
+      "file": "qwen3-0.6b-q8_0.gguf",
+      "file_bytes": 804759680,
+      "rss_bytes": 1380962304
+    },
+    "q4_k_m": {
+      "file": "qwen3-0.6b-q4_k_m.gguf",
+      "file_bytes": 484226176,
+      "rss_bytes": 1273606144
+    }
+  }
+}
